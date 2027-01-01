@@ -5,8 +5,9 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "fs";
 import { dirname } from "path";
-var DEFAULT_DB = "~/.kawaii-finance/finance.db";
-var EXPENSE_CATEGORIES = ["\u5403\u996D", "\u4EA4\u901A", "\u8D2D\u7269", "\u8BA2\u9605", "\u5A31\u4E50", "\u65E5\u7528", "\u5176\u4ED6"];
+import { homedir } from "os";
+var DEFAULT_DB = `${homedir()}/.kawaii-finance/finance.db`;
+var EXPENSE_CATEGORIES = ["\u5403\u996D", "\u4EA4\u901A", "\u8D2D\u7269", "\u4EBA\u5DE5\u667A\u80FD", "\u57FA\u7840\u8BBE\u65BD", "\u8BA2\u9605", "\u5A31\u4E50", "\u65E5\u7528", "\u4FDD\u5065\u54C1", "\u793C\u7269", "\u5176\u4ED6"];
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS txn (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -25,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_txn_date ON txn(date);
 CREATE INDEX IF NOT EXISTS idx_txn_cat  ON txn(category);
 
 CREATE TABLE IF NOT EXISTS account (
-  name       TEXT PRIMARY KEY,        -- \u793A\u4F8B\u94F6\u884C / \u793A\u4F8B\u652F\u4ED8 / \u6512\u94B1\u7F50 / \u9EC4\u91D1 / \u503A\u57FA ...
+  name       TEXT PRIMARY KEY,        -- \u793A\u4F8B\u94F6\u884C / \u793A\u4F8B\u652F\u4ED8 / \u9EC4\u91D1 / \u503A\u57FA ...
   kind       TEXT NOT NULL,           -- cash | invest | reserve
   balance    REAL NOT NULL,           -- \u5F53\u524D\u4F59\u989D\uFF08\u5143\uFF09
   locked     REAL DEFAULT 0,          -- \u5176\u4E2D\u9501\u5B9A/\u4E0D\u53EF\u52A8\u90E8\u5206
@@ -87,6 +88,11 @@ function money(v) {
   const s = v.toFixed(2);
   return s.endsWith(".00") ? s.slice(0, -3) : s;
 }
+function qty(v) {
+  if (v === null || Number.isNaN(v))
+    return "\u2014";
+  return String(Number(v.toFixed(6)));
+}
 function parseArgs(argv) {
   const positional = [];
   const opts = {};
@@ -133,16 +139,20 @@ function die(msg) {
 
 // source/src/account.ts
 var ACCOUNT_KINDS = ["\u8D44\u91D1", "\u8D1F\u503A", "\u8D44\u4EA7"];
+var MAX_ACCOUNT_DEPTH = 5;
+var DEFAULT_CURRENCY = "CNY";
 function ensureAccountSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS account_info (
-      code       TEXT PRIMARY KEY,          -- \u77ED\u7801\uFF1ACARD-1234 / WALLET-A / BAI\u0422IAO
+      code       TEXT PRIMARY KEY,          -- \u77ED\u7801\uFF1ACARD-1234 / WALLET-A / COIN-USDT
       name       TEXT NOT NULL,             -- \u5168\u540D\uFF1A\u793A\u4F8B\u4FE1\u7528\u5361
       kind       TEXT NOT NULL,             -- \u8D44\u91D1 | \u8D1F\u503A | \u8D44\u4EA7
       org        TEXT,                      -- \u673A\u6784\uFF1A\u793A\u4F8B\u94F6\u884C / \u793A\u4F8B\u652F\u4ED8 / \u793A\u4F8B\u5546\u57CE
       last4      TEXT,                      -- \u5361\u53F7\u540E\u56DB\u4F4D
       note       TEXT,
       active     INTEGER DEFAULT 1,
+      currency   TEXT DEFAULT 'CNY',        -- \u539F\u751F\u5E01\u79CD\uFF1ACNY / USD / USDT / HKD
+      parent     TEXT,                      -- \u4E0A\u7EA7\u8D26\u6237 code\uFF08NULL=\u9876\u5C42\uFF09\uFF1B\u6811\u6700\u591A 5 \u5C42
       created_at TEXT
     );
     CREATE TABLE IF NOT EXISTS balance_snapshot (
@@ -150,7 +160,9 @@ function ensureAccountSchema(db) {
       date       TEXT NOT NULL,
       time       TEXT,
       account    TEXT NOT NULL,
-      balance    REAL NOT NULL,             -- \u8D1F\u503A\u8BB0\u6B63\u6570\uFF08\u6B20\u591A\u5C11\uFF09\uFF0C\u7EDF\u8BA1\u65F6\u53D6\u8D1F
+      balance    REAL NOT NULL,             -- \u6298\u7B97\u6210\u4EBA\u6C11\u5E01\u7684\u5E02\u503C\uFF1B\u8D1F\u503A\u8BB0\u6B63\u6570\uFF08\u6B20\u591A\u5C11\uFF09\uFF0C\u7EDF\u8BA1\u65F6\u53D6\u8D1F
+      qty        REAL,                      -- \u539F\u751F\u6570\u91CF\uFF08\u5982 5.995218 USDT\uFF09
+      rate       REAL,                      -- \u6298\u7B97\u6C47\u7387\uFF08\u5982 6.6782\uFF09
       note       TEXT,
       created_at TEXT,
       UNIQUE(date, account)
@@ -167,12 +179,62 @@ function ensureAccountSchema(db) {
     db.exec("ALTER TABLE account_info ADD COLUMN opening_balance REAL DEFAULT 0");
   if (!acols.includes("opening_date"))
     db.exec("ALTER TABLE account_info ADD COLUMN opening_date TEXT");
+  if (!acols.includes("currency"))
+    db.exec("ALTER TABLE account_info ADD COLUMN currency TEXT DEFAULT 'CNY'");
+  if (!acols.includes("parent"))
+    db.exec("ALTER TABLE account_info ADD COLUMN parent TEXT");
+  const scols = db.query("PRAGMA table_info(balance_snapshot)").all().map((c) => c.name);
+  if (!scols.includes("qty"))
+    db.exec("ALTER TABLE balance_snapshot ADD COLUMN qty REAL");
+  if (!scols.includes("rate"))
+    db.exec("ALTER TABLE balance_snapshot ADD COLUMN rate REAL");
 }
 function findAccount(db, code) {
   return db.query("SELECT * FROM account_info WHERE code = ?").get(code) ?? null;
 }
 function normCode(v) {
   return v.trim().toUpperCase();
+}
+function parentOf(db, code) {
+  const r = db.query("SELECT parent FROM account_info WHERE code = ?").get(code);
+  return r?.parent ?? null;
+}
+function accountDepth(db, code) {
+  let depth = 1;
+  let cur = code;
+  const seen = new Set;
+  while (true) {
+    const p = parentOf(db, cur);
+    if (!p || seen.has(p))
+      break;
+    seen.add(p);
+    depth += 1;
+    cur = p;
+  }
+  return depth;
+}
+function validateParent(db, code, raw) {
+  if (!raw)
+    return null;
+  const parent = normCode(raw);
+  if (parent === code)
+    die(`\u7236\u8D26\u6237\u4E0D\u80FD\u662F\u81EA\u5DF1\uFF1A${code}`);
+  if (!findAccount(db, parent))
+    die(`\u7236\u8D26\u6237 ${parent} \u4E0D\u5B58\u5728\uFF0C\u5148 account add \u5EFA\u5B83`);
+  let cur = parent;
+  const seen = new Set;
+  while (cur) {
+    if (cur === code)
+      die(`\u4F1A\u5F62\u6210\u73AF\uFF1A${code} \u4E0D\u80FD\u6302\u5728 ${parent} \u4E0B\u9762`);
+    if (seen.has(cur))
+      break;
+    seen.add(cur);
+    cur = parentOf(db, cur);
+  }
+  const depth = accountDepth(db, parent) + 1;
+  if (depth > MAX_ACCOUNT_DEPTH)
+    die(`\u5C42\u7EA7\u8D85\u9650\uFF1A${code} \u4F1A\u6210\u4E3A\u7B2C ${depth} \u5C42\uFF08\u6700\u591A ${MAX_ACCOUNT_DEPTH} \u5C42\uFF09`);
+  return parent;
 }
 function cmdAccountAdd(db, opts) {
   const codeRaw = str(opts.code);
@@ -186,12 +248,23 @@ function cmdAccountAdd(db, opts) {
   if (!ACCOUNT_KINDS.includes(kind)) {
     die(`--kind \u5FC5\u987B\u662F\uFF1A${ACCOUNT_KINDS.join(" / ")}`);
   }
-  db.query(`INSERT INTO account_info (code, name, kind, org, last4, note, active, opening_balance, opening_date, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+  const currency = (str(opts.currency) ?? DEFAULT_CURRENCY).trim().toUpperCase();
+  const existing = findAccount(db, code);
+  const parent = opts.parent !== undefined ? validateParent(db, code, str(opts.parent) ?? "") : existing?.parent ?? null;
+  db.query(`INSERT INTO account_info (code, name, kind, org, last4, note, active, opening_balance, opening_date, currency, parent, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
      ON CONFLICT(code) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-       org=excluded.org, last4=excluded.last4, note=excluded.note, active=1`).run(code, name, kind, str(opts.org) ?? null, str(opts.last4) ?? null, str(opts.note) ?? null, num(opts.opening) ?? 0, today(), new Date().toISOString());
-  process.stdout.write(`\u8D26\u6237\u5DF2\u5B58\uFF1A[${kind}] ${code} ${name}
+       org=excluded.org, last4=excluded.last4, note=excluded.note, active=1,
+       currency=excluded.currency, parent=excluded.parent`).run(code, name, kind, str(opts.org) ?? null, str(opts.last4) ?? null, str(opts.note) ?? null, num(opts.opening) ?? 0, today(), currency, parent, new Date().toISOString());
+  const cur = currency !== DEFAULT_CURRENCY ? `\uFF08\u5E01\u79CD ${currency}\uFF09` : "";
+  const pTxt = parent ? `\uFF08\u4E0A\u7EA7 ${parent}\uFF09` : "";
+  process.stdout.write(`\u8D26\u6237\u5DF2\u5B58\uFF1A[${kind}] ${code} ${name}${cur}${pTxt}
 `);
+}
+function nativeText(b) {
+  if (b.qty === null || b.rate === null || b.currency === DEFAULT_CURRENCY)
+    return "";
+  return ` ${qty(b.qty)} ${b.currency} @${b.rate}`;
 }
 function cmdAccountList(db) {
   const rows = db.query("SELECT * FROM account_info WHERE active = 1 ORDER BY kind, code").all();
@@ -200,13 +273,39 @@ function cmdAccountList(db) {
 `);
     return;
   }
+  const byCode = new Map(rows.map((r) => [r.code, r]));
+  const kids = new Map;
   for (const r of rows) {
+    const p = r.parent && byCode.has(r.parent) ? r.parent : null;
+    if (!p)
+      continue;
+    const list = kids.get(p) ?? [];
+    list.push(r);
+    kids.set(p, list);
+  }
+  const roots = rows.filter((r) => !(r.parent && byCode.has(r.parent)));
+  const line = (r, depth) => {
+    const indent = depth > 1 ? "  ".repeat(depth - 1) + "\u2514 " : "";
     const b = accountBalance(db, r);
     const tag = b.live ? "\u5B9E\u65F6" : "\u5E02\u503C";
     const debtMark = r.kind === "\u8D1F\u503A" ? "\uFF08\u6B20\uFF09" : "";
-    process.stdout.write(`${r.kind.padEnd(2, "\u3000")}  ${r.code.padEnd(14)} ${r.name.padEnd(16, "\u3000")}  ${tag} \xA5${money(b.balance)}${debtMark}
+    const children = kids.get(r.code) ?? [];
+    if (children.length) {
+      const sum = children.reduce((a, c) => a + accountBalance(db, c).balance, 0);
+      process.stdout.write(`${indent}${r.kind.padEnd(2, "\u3000")}  ${r.code.padEnd(14)} ${r.name.padEnd(16, "\u3000")}  \uFF08\u5BB9\u5668 \xB7 ${children.length} \u4E2A\u5B50\u8D26\u6237\uFF0C\u5408\u8BA1 \xA5${money(sum)}\uFF09
 `);
-  }
+      return;
+    }
+    process.stdout.write(`${indent}${r.kind.padEnd(2, "\u3000")}  ${r.code.padEnd(14)} ${r.name.padEnd(16, "\u3000")}  ${tag}${nativeText(b)}  \xA5${money(b.balance)}${debtMark}
+`);
+  };
+  const walk = (r, depth) => {
+    line(r, depth);
+    for (const c of kids.get(r.code) ?? [])
+      walk(c, depth + 1);
+  };
+  for (const r of roots)
+    walk(r, 1);
 }
 function ledgerNet(db, code) {
   const r = db.query(`SELECT COALESCE(SUM(CASE
@@ -215,27 +314,43 @@ function ledgerNet(db, code) {
           ELSE 0 END), 0) AS net
          FROM txn WHERE account = ?`).get(code);
   const inflow = db.query("SELECT COALESCE(SUM(amount), 0) AS s FROM txn WHERE to_account = ? AND direction = 'transfer'").get(code);
-  return r.net + inflow.s;
+  const flip = findAccount(db, code)?.kind === "\u8D1F\u503A" ? -1 : 1;
+  return (r.net + inflow.s) * flip;
 }
 function accountBalance(db, row) {
+  const currency = row.currency ?? DEFAULT_CURRENCY;
   if (row.kind === "\u8D44\u4EA7") {
     const s = latestSnapshot(db, row.code);
-    return { balance: s?.balance ?? row.opening_balance ?? 0, date: s?.date ?? "-", live: false };
+    return {
+      balance: s?.balance ?? row.opening_balance ?? 0,
+      date: s?.date ?? "-",
+      live: false,
+      qty: s?.qty ?? null,
+      rate: s?.rate ?? null,
+      currency
+    };
   }
   const base = row.opening_balance ?? 0;
-  return { balance: base + ledgerNet(db, row.code), date: row.opening_date ?? "-", live: true };
+  return { balance: base + ledgerNet(db, row.code), date: row.opening_date ?? "-", live: true, qty: null, rate: null, currency };
 }
 function cmdAccountSnap(db, opts) {
   const codeRaw = str(opts.code);
-  const bal = num(opts.balance);
   if (!codeRaw)
     die("--code \u5FC5\u586B");
-  if (bal === null)
-    die("--balance \u5FC5\u586B\uFF08\u8D1F\u503A\u8BB0\u6B63\u6570\uFF1D\u6B20\u591A\u5C11\uFF09");
   const code = normCode(codeRaw);
   const row = findAccount(db, code);
   if (!row)
     die(`\u8D26\u6237 ${code} \u4E0D\u5B58\u5728\uFF0C\u5148 account add`);
+  const nativeQty = num(opts.qty);
+  const rate = num(opts.rate);
+  let bal = num(opts.balance);
+  if (row.kind === "\u8D44\u4EA7" && (nativeQty !== null || rate !== null)) {
+    if (nativeQty === null || rate === null)
+      die("--qty \u548C --rate \u8981\u4E00\u8D77\u7ED9\uFF08\u6570\u91CF + \u6C47\u7387\uFF09");
+    bal = Math.round(nativeQty * rate * 100) / 100;
+  }
+  if (bal === null)
+    die("--balance \u5FC5\u586B\uFF08\u6216\u7528 --qty 5.99 --rate 6.68\uFF09");
   const date = str(opts.date) ?? today();
   const time = str(opts.time) ?? nowHm();
   if (row.kind !== "\u8D44\u4EA7") {
@@ -249,21 +364,35 @@ function cmdAccountSnap(db, opts) {
 `);
     return;
   }
-  db.query(`INSERT INTO balance_snapshot (date, time, account, balance, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+  db.query(`INSERT INTO balance_snapshot (date, time, account, balance, qty, rate, note, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(date, account) DO UPDATE SET balance=excluded.balance,
-       time=excluded.time, note=excluded.note`).run(date, time, code, bal, str(opts.note) ?? null, new Date().toISOString());
-  process.stdout.write(`\u5E02\u503C\u5FEB\u7167\u5DF2\u8BB0 ${date} ${code} \xA5${money(bal)}
+       time=excluded.time, qty=excluded.qty, rate=excluded.rate, note=excluded.note`).run(date, time, code, bal, nativeQty, rate, str(opts.note) ?? null, new Date().toISOString());
+  const cur = row.currency ?? DEFAULT_CURRENCY;
+  const detail = nativeQty !== null && rate !== null ? ` ${qty(nativeQty)} ${cur} @${rate} = \xA5${money(bal)}` : ` \xA5${money(bal)}`;
+  process.stdout.write(`\u5E02\u503C\u5FEB\u7167\u5DF2\u8BB0 ${date} ${code}${detail}
 `);
 }
 function latestSnapshot(db, code) {
   return db.query("SELECT * FROM balance_snapshot WHERE account = ? ORDER BY date DESC, id DESC LIMIT 1").get(code);
 }
 function netWorth(db) {
-  const rows = db.query("SELECT * FROM account_info WHERE active = 1").all();
+  const all = db.query("SELECT * FROM account_info WHERE active = 1").all();
+  const parents = new Set(all.map((r) => r.parent).filter((p) => !!p));
+  const rows = all.filter((r) => !parents.has(r.code));
   const items = rows.map((r) => {
     const b = accountBalance(db, r);
-    return { code: r.code, name: r.name, kind: r.kind, balance: b.balance, date: b.date, live: b.live };
+    return {
+      code: r.code,
+      name: r.name,
+      kind: r.kind,
+      balance: b.balance,
+      date: b.date,
+      live: b.live,
+      qty: b.qty,
+      rate: b.rate,
+      currency: b.currency
+    };
   });
   const sum = (k) => items.filter((i) => i.kind === k).reduce((a, b) => a + b.balance, 0);
   const cash = sum("\u8D44\u91D1");
@@ -276,8 +405,10 @@ function netWorth(db) {
 var CATEGORY_HINTS = [
   ["\u5403\u996D", ["\u996D", "\u98DF\u5802", "\u9762", "\u83DC", "\u9E21", "\u8089", "\u86CB", "\u5496\u5561", "\u5976\u8336", "\u745E\u5E78", "\u661F\u5DF4\u514B", "\u5916\u5356", "\u65E9\u9910", "\u5348\u9910", "\u665A\u9910", "\u6C34\u679C", "\u96F6\u98DF", "\u5DE7\u514B\u529B", "\u725B\u5976", "\u62C9\u9762", "\u9EBB\u8FA3", "\u706B\u9505", "\u9EA6\u5F53\u52B3", "\u80AF\u5FB7\u57FA", "\u65E9\u70B9", "\u5305\u5B50", "\u9992\u5934", "\u6D77\u82D4", "\u7FC5"]],
   ["\u4EA4\u901A", ["\u5730\u94C1", "\u516C\u4EA4", "\u6253\u8F66", "\u987A\u98CE\u8F66", "\u8F66\u8D39", "\u9AD8\u94C1", "\u706B\u8F66", "\u673A\u7968", "\u6CB9\u8D39", "\u505C\u8F66", "\u5171\u4EAB\u5355\u8F66", "\u6EF4\u6EF4", "\u9AD8\u5FB7"]],
-  ["\u8BA2\u9605", ["\u8BA2\u9605", "\u4F1A\u5458", "vip", "\u4F1A\u5458\u8D39", "\u7EED\u8D39", "\u670D\u52A1\u5668", "vps", "\u57DF\u540D", "\u4E91", "github", "chatgpt", "claude", "api", "\u6D41\u91CF\u5361", "\u8BDD\u8D39"]],
-  ["\u8D2D\u7269", ["\u4E70", "\u8863\u670D", "\u978B", "\u889C", "\u4E66", "\u6559\u6750", "\u8033\u673A", "\u6570\u7801", "\u5FEB\u9012", "\u7F51\u8D2D", "\u6DD8\u5B9D", "\u793A\u4F8B\u5546\u57CE", "\u62FC\u591A\u591A", "\u95F2\u9C7C"]],
+  ["\u4EBA\u5DE5\u667A\u80FD", ["deepinfra", "openai", "anthropic", "claude", "chatgpt", "gemini", "qwen", "\u5343\u95EE", "\u963F\u91CC\u4E91", "\u767E\u70BC", "token", "tokenplan", "api", "embedding", "\u6A21\u578B", "\u7B97\u529B", "gpu", "\u5927\u6A21\u578B"]],
+  ["\u57FA\u7840\u8BBE\u65BD", ["\u670D\u52A1\u5668", "vps", "cdn", "\u5B58\u50A8", "\u5BF9\u8C61\u5B58\u50A8", "backblaze", "b2", "r2", "cloudflare", "\u57DF\u540D", "\u96A7\u9053", "tunnel", "heroku", "netcup", "ecs", "oss", "\u5E26\u5BBD", "\u6570\u636E\u5E93", "redis", "uptime", "\u76D1\u63A7"]],
+  ["\u8BA2\u9605", ["\u8BA2\u9605", "\u4F1A\u5458", "vip", "\u4F1A\u5458\u8D39", "\u7EED\u8D39", "github", "\u6D41\u91CF\u5361", "\u8BDD\u8D39"]],
+  ["\u8D2D\u7269", ["\u4E70", "\u8863\u670D", "\u978B", "\u889C", "\u4E66", "\u6559\u6750", "\u8033\u673A", "\u6570\u7801", "\u5FEB\u9012", "\u7F51\u8D2D", "\u6DD8\u5B9D", "\u4EAC\u4E1C", "\u62FC\u591A\u591A", "\u95F2\u9C7C"]],
   ["\u5A31\u4E50", ["\u6E38\u620F", "epic", "steam", "\u7535\u5F71", "\u6F14\u51FA", "\u673A\u5385", "maimai", "\u821E\u840C", "\u5531\u6B4C", "\u7968"]],
   ["\u65E5\u7528", ["\u7EB8", "\u6D17\u53D1", "\u6C90\u6D74", "\u7259\u818F", "\u7EB8\u5DFE", "\u6D17\u8863", "\u6C34\u7535", "\u7F51\u8D39", "\u5BBF\u820D", "\u7406\u53D1"]]
 ];
@@ -294,8 +425,8 @@ function isCategory(v) {
 }
 function cmdTxnAdd(db, opts) {
   const amount = num(opts.amount);
-  if (amount === null || amount <= 0)
-    die("--amount \u5FC5\u987B\u662F\u6B63\u6570");
+  if (amount === null || amount < 0)
+    die("--amount \u5FC5\u987B\u662F\u6B63\u6570\u6216 0");
   const item = str(opts.item);
   if (!item)
     die("--item \u4E0D\u80FD\u4E3A\u7A7A\uFF08\u8BB0\u5F55\u7684\u662F\u4EC0\u4E48\uFF09");
@@ -312,7 +443,8 @@ function cmdTxnAdd(db, opts) {
   const arrow = direction === "in" ? "+" : "-";
   const acc = account ? `  <${account}>` : "";
   const to = toAccount ? ` \u2192 <${toAccount}>` : "";
-  process.stdout.write(`\u5DF2\u8BB0\u5F55 #${id}  ${date} ${time}  ${arrow}\xA5${money(amount)}  [${category}] ${item}${acc}${to}
+  const zero = amount === 0 ? "  \uFF08\u5360\u4F4D\u6D41\u6C34\uFF1A\u91D1\u989D 0\uFF0C\u4E0D\u52A8\u4F59\u989D\uFF09" : "";
+  process.stdout.write(`\u5DF2\u8BB0\u5F55 #${id}  ${date} ${time}  ${arrow}\xA5${money(amount)}  [${category}] ${item}${acc}${to}${zero}
 `);
 }
 function resolveAccount(db, raw) {
@@ -357,8 +489,8 @@ function cmdTxnEdit(db, opts) {
   };
   if (opts.amount !== undefined) {
     const a = num(opts.amount);
-    if (a === null || a <= 0)
-      die("--amount \u5FC5\u987B\u662F\u6B63\u6570");
+    if (a === null || a < 0)
+      die("--amount \u5FC5\u987B\u662F\u6B63\u6570\u6216 0");
     put("amount", a);
   }
   if (opts.item !== undefined)
@@ -545,9 +677,12 @@ var HELP = `kawaii-finance \u2014\u2014 \u968F\u624B\u8BB0\u8D26 + \u6BCF\u65E5\
 
 \u8D26\u6237\uFF08\u5148\u5EFA\u8D26\u6237\uFF0C\u6D41\u6C34\u624D\u6709\u5F52\u5C5E\uFF09\uFF1A
   bun app.js account add --code CARD-1234 --name "\u793A\u4F8B\u4FE1\u7528\u5361" --kind \u8D44\u91D1 --org \u793A\u4F8B\u94F6\u884C --last4 1234
+  bun app.js account add --code WALLET-A-SUB --name "\u652F\u4ED8\u4F59\u989D\xB7\u5B50\u8D26\u6237" --kind \u8D44\u91D1 --parent WALLET-A   # \u6811\u72B6\uFF1A\u6700\u591A 5 \u5C42
   bun app.js account add --code CREDIT --name "\u793A\u4F8B\u4FE1\u7528\u4ED8" --kind \u8D1F\u503A --org \u793A\u4F8B\u652F\u4ED8
+  bun app.js account add --code COIN-USDT --name "USDT" --kind \u8D44\u4EA7 --currency USDT
   bun app.js account list
   bun app.js account snap --code CARD-1234 --balance 30 [--date 2026-11-22]   # \u4F59\u989D\u5FEB\u7167\uFF08\u8D1F\u503A\u8BB0\u6B63\u6570\uFF09
+  bun app.js account snap --code COIN-USDT --qty 5.995218 --rate 6.6782  # \u8D44\u4EA7\u6309\u5E01\u79CD\u6570\u91CF+\u6C47\u7387\u6298\u7B97 CNY
   bun app.js nw                                                             # \u51C0\u8D44\u4EA7\u6C47\u603B
   kind\uFF1A${ACCOUNT_KINDS.join(" / ")}
 
@@ -599,7 +734,8 @@ function main() {
     const L = [`\uD83D\uDCB0 \u51C0\u8D44\u4EA7 \xA5${money(n.total)}`, ""];
     for (const i of n.items) {
       const tag = i.live ? "\u5B9E\u65F6" : "\u5E02\u503C";
-      L.push(`  ${i.kind}  ${i.code.padEnd(14)} ${i.name}  \xA5${money(i.balance)}  ${tag}(${i.date})`);
+      const native = i.qty !== null && i.rate !== null && i.currency !== "CNY" ? `  ${qty(i.qty)} ${i.currency} @${i.rate}` : "";
+      L.push(`  ${i.kind}  ${i.code.padEnd(14)} ${i.name}${native}  \xA5${money(i.balance)}  ${tag}(${i.date})`);
     }
     L.push("");
     L.push(`\u8D44\u91D1 \xA5${money(n.cash)} + \u8D44\u4EA7 \xA5${money(n.asset)} \u2212 \u8D1F\u503A \xA5${money(n.debt)} = \xA5${money(n.total)}`);

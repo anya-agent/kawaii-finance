@@ -55,6 +55,12 @@ export function money(v: number | null): string {
   return s.endsWith(".00") ? s.slice(0, -3) : s;
 }
 
+/** 数量格式化：最多 6 位小数，去掉尾随 0（币种数量用，如 5.995218 USDT） */
+export function qty(v: number | null): string {
+  if (v === null || Number.isNaN(v)) return "—";
+  return String(Number(v.toFixed(6)));
+}
+
 export function mean(xs: number[]): number | null {
   return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
 }

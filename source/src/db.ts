@@ -2,11 +2,12 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { homedir } from "node:os";
 
-export const DEFAULT_DB = "~/.kawaii-finance/finance.db";
+export const DEFAULT_DB = `${homedir()}/.kawaii-finance/finance.db`;
 
 /** 支出类目：粗粒度，够用即可（改这里等于改全局口径） */
-export const EXPENSE_CATEGORIES = ["吃饭", "交通", "购物", "订阅", "娱乐", "日用", "其他"] as const;
+export const EXPENSE_CATEGORIES = ["吃饭", "交通", "购物", "人工智能", "基础设施", "订阅", "娱乐", "日用", "保健品", "礼物", "其他"] as const;
 export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
 
 export const SCHEMA = `
@@ -27,7 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_txn_date ON txn(date);
 CREATE INDEX IF NOT EXISTS idx_txn_cat  ON txn(category);
 
 CREATE TABLE IF NOT EXISTS account (
-  name       TEXT PRIMARY KEY,        -- 示例银行 / 示例支付 / 攒钱罐 / 黄金 / 债基 ...
+  name       TEXT PRIMARY KEY,        -- 示例银行 / 示例支付 / 黄金 / 债基 ...
   kind       TEXT NOT NULL,           -- cash | invest | reserve
   balance    REAL NOT NULL,           -- 当前余额（元）
   locked     REAL DEFAULT 0,          -- 其中锁定/不可动部分

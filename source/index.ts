@@ -13,15 +13,18 @@ import {
   ACCOUNT_KINDS,
 } from "./src/account.ts";
 import { buildBrief, renderBrief, setConfig, getConfig } from "./src/brief.ts";
-import { money, num, str, die, parseArgs } from "./src/util.ts";
+import { money, num, str, die, parseArgs, qty } from "./src/util.ts";
 
 const HELP = `kawaii-finance —— 随手记账 + 每日理财简报
 
 账户（先建账户，流水才有归属）：
   bun app.js account add --code CARD-1234 --name "示例信用卡" --kind 资金 --org 示例银行 --last4 1234
+  bun app.js account add --code WALLET-A-SUB --name "支付余额·子账户" --kind 资金 --parent WALLET-A   # 树状：最多 5 层
   bun app.js account add --code CREDIT --name "示例信用付" --kind 负债 --org 示例支付
+  bun app.js account add --code COIN-USDT --name "USDT" --kind 资产 --currency USDT
   bun app.js account list
   bun app.js account snap --code CARD-1234 --balance 30 [--date 2026-11-22]   # 余额快照（负债记正数）
+  bun app.js account snap --code COIN-USDT --qty 5.995218 --rate 6.6782  # 资产按币种数量+汇率折算 CNY
   bun app.js nw                                                             # 净资产汇总
   kind：${ACCOUNT_KINDS.join(" / ")}
 
@@ -73,7 +76,9 @@ function main() {
     const L: string[] = [`💰 净资产 ¥${money(n.total)}`, ""];
     for (const i of n.items) {
       const tag = i.live ? "实时" : "市值";
-      L.push(`  ${i.kind}  ${i.code.padEnd(14)} ${i.name}  ¥${money(i.balance)}  ${tag}(${i.date})`);
+      const native =
+        i.qty !== null && i.rate !== null && i.currency !== "CNY" ? `  ${qty(i.qty)} ${i.currency} @${i.rate}` : "";
+      L.push(`  ${i.kind}  ${i.code.padEnd(14)} ${i.name}${native}  ¥${money(i.balance)}  ${tag}(${i.date})`);
     }
     L.push("");
     L.push(`资金 ¥${money(n.cash)} + 资产 ¥${money(n.asset)} − 负债 ¥${money(n.debt)} = ¥${money(n.total)}`);
